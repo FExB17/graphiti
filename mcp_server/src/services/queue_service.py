@@ -2,11 +2,33 @@
 
 import asyncio
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+MAX_EPISODE_RETRIES = int(os.getenv('GRAPHITI_EPISODE_MAX_RETRIES', '3'))
+EPISODE_RETRY_DELAY_SECONDS = float(os.getenv('GRAPHITI_EPISODE_RETRY_DELAY_SECONDS', '12'))
+
+
+def _is_transient_episode_error(error: Exception) -> bool:
+    """Best-effort detection for retryable rate limit / gateway failures."""
+    message = str(error).lower()
+    retry_markers = (
+        '429',
+        'too many requests',
+        'rate limit',
+        'ratelimit',
+        'timeout',
+        'temporarily unavailable',
+        'connection reset',
+        '502',
+        '503',
+        '504',
+    )
+    return any(marker in message for marker in retry_markers)
 
 
 class QueueService:
@@ -127,26 +149,38 @@ class QueueService:
 
         async def process_episode():
             """Process the episode using the graphiti client."""
-            try:
-                logger.info(f'Processing episode {uuid} for group {group_id}')
+            for attempt in range(1, MAX_EPISODE_RETRIES + 1):
+                try:
+                    logger.info(
+                        f'Processing episode {uuid} for group {group_id} '
+                        f'(attempt {attempt}/{MAX_EPISODE_RETRIES})'
+                    )
 
-                # Process the episode using the graphiti client
-                await self._graphiti_client.add_episode(
-                    name=name,
-                    episode_body=content,
-                    source_description=source_description,
-                    source=episode_type,
-                    group_id=group_id,
-                    reference_time=datetime.now(timezone.utc),
-                    entity_types=entity_types,
-                    uuid=uuid,
-                )
+                    await self._graphiti_client.add_episode(
+                        name=name,
+                        episode_body=content,
+                        source_description=source_description,
+                        source=episode_type,
+                        group_id=group_id,
+                        reference_time=datetime.now(timezone.utc),
+                        entity_types=entity_types,
+                        uuid=uuid,
+                    )
 
-                logger.info(f'Successfully processed episode {uuid} for group {group_id}')
+                    logger.info(f'Successfully processed episode {uuid} for group {group_id}')
+                    return
+                except Exception as e:
+                    if attempt < MAX_EPISODE_RETRIES and _is_transient_episode_error(e):
+                        delay = EPISODE_RETRY_DELAY_SECONDS * attempt
+                        logger.warning(
+                            f'Retryable failure for episode {uuid} in group {group_id}: {str(e)}. '
+                            f'Retrying in {delay:.1f}s.'
+                        )
+                        await asyncio.sleep(delay)
+                        continue
 
-            except Exception as e:
-                logger.error(f'Failed to process episode {uuid} for group {group_id}: {str(e)}')
-                raise
+                    logger.error(f'Failed to process episode {uuid} for group {group_id}: {str(e)}')
+                    raise
 
         # Use the existing add_episode_task method to queue the processing
         return await self.add_episode_task(group_id, process_episode)

@@ -83,13 +83,16 @@ class Versions(TypedDict):
 def extract_message(context: dict[str, Any]) -> list[Message]:
     sys_prompt = (
         'You are an entity extraction specialist for conversational messages. '
-        'NEVER extract abstract concepts, feelings, or generic words.'
+        'Prefer concrete entities, but also extract stable conceptual entities when the message '
+        'explicitly treats them as the object of a preference, plan, belief, fear, practice, '
+        'habit, or long-term goal.'
     )
 
     user_prompt = f"""
 NEVER extract any of the following:
 - Pronouns (you, me, I, he, she, they, we, us, it, them, him, her, this, that, those)
-- Abstract concepts or feelings (joy, balance, growth, resilience, happiness, passion, motivation)
+- Vague standalone affect words or abstractions (joy, balance, growth, resilience, happiness,
+  passion, motivation) when they are not phrased as a stable, referencable concept
 - Generic common nouns or bare object words (day, life, people, work, stuff, things, food, time,
   way, tickets, supplies, clothes, keys, gear)
 - Generic media/content nouns unless uniquely identified in the node name itself (photo, pic, picture,
@@ -133,6 +136,10 @@ reference entities. Only extract distinct entities from the CURRENT MESSAGE.
 2. **Entity Identification**:
    - Extract named entities and specific, concrete things that are **explicitly** mentioned in the CURRENT MESSAGE.
    - Only extract entities that are specific enough to be uniquely identifiable. Ask: "Could this have its own Wikipedia article or database entry, OR is it specific enough to distinguish from other items of the same category within this conversation?"
+   - Also extract stable conceptual entities when the text explicitly presents them as something the
+     speaker prefers, fears, believes, practices, intends, or repeatedly uses. Convert these into
+     short standalone noun phrases that will still make sense later (for example, "short direct practical answers",
+     "clear follow-up questions", "incremental work", "testing after each step").
    - For objects, possessions, and physical items, extract when they are specific enough
      to distinguish from other items of the same category. SHOULD be extracted:
      - Brand-named items ("Gamecube", "Ford Mustang", "Moen faucet")
@@ -154,6 +161,8 @@ reference entities. Only extract distinct entities from the CURRENT MESSAGE.
 4. **Exclusions**:
    - Do NOT extract entities representing relationships or actions.
    - Do NOT extract dates, times, or other temporal information — these will be handled separately.
+   - Do NOT extract pure emotional states or vague inner qualities unless the text treats them as
+     named, stable concepts in their own right.
    - When in doubt, do NOT extract.
 
 5. **Specificity**:
@@ -200,6 +209,12 @@ Do NOT extract: "pic" (generic media noun), "game" (generic event noun), "event"
 Message: "Jordan: We won by a tight score. Scoring that last basket felt incredible."
 Good extractions: "Jordan" (speaker)
 Do NOT extract: "basket" (ambiguous bare noun that depends on sentence context)
+</EXAMPLE>
+
+<EXAMPLE>
+Message: "Furkan: I prefer short, direct, practical answers and want clear follow-up questions instead of speculation."
+Good extractions: "Furkan" (speaker), "short direct practical answers" (Preference), "clear follow-up questions" (Preference), "speculation" (Topic)
+Do NOT extract: "prefer" (action), "important decisions" (too broad without the actual preferred concept)
 </EXAMPLE>
 
 {context['custom_extraction_instructions']}
@@ -278,13 +293,16 @@ Do NOT extract: "photo" (generic media noun), "event" (generic event noun), "gov
 def extract_text(context: dict[str, Any]) -> list[Message]:
     sys_prompt = (
         'You are an entity extraction specialist for unstructured text. '
-        'NEVER extract abstract concepts, feelings, or generic words.'
+        'Prefer concrete entities, but also extract stable conceptual entities when the text '
+        'explicitly presents them as preferences, plans, beliefs, fears, practices, habits, or '
+        'long-term goals.'
     )
 
     user_prompt = f"""
 NEVER extract:
 - Pronouns (you, me, he, she, they, it, them, him, her, we, us, this, that, those)
-- Abstract concepts (joy, balance, growth, resilience, passion, motivation)
+- Vague standalone abstractions (joy, balance, growth, resilience, passion, motivation) when they
+  are not phrased as stable, referencable concepts
 - Generic common nouns or bare object words (day, life, people, work, stuff, things, food, time,
   tickets, supplies, clothes, keys, gear)
 - Generic media/content nouns unless uniquely identified in the node name itself (photo, pic, picture,
@@ -314,15 +332,21 @@ Only extract entities specific enough to be uniquely identifiable — ask: "Coul
 
 Guidelines:
 1. Extract named entities and specific, concrete things.
-2. Do not create nodes for relationships or actions.
-3. Do not create nodes for temporal information like dates, times or years.
-4. Be explicit in node names, using full names and avoiding abbreviations.
-5. Always use the most specific form from the text (e.g., "road cycling" not "cycling",
+2. Also extract stable conceptual entities when the text explicitly frames them as the object of a
+   preference, plan, fear, belief, practice, habit, or long-term goal. Phrase them as short,
+   standalone noun phrases that remain meaningful later, such as "short direct practical answers",
+   "clear follow-up questions", "incremental work", or "testing after each step".
+3. Do not create nodes for relationships or actions.
+4. Do not create nodes for temporal information like dates, times or years.
+5. Be explicit in node names, using full names and avoiding abbreviations.
+6. Always use the most specific form from the text (e.g., "road cycling" not "cycling",
    "wool coat" not "coat"). Include qualifying context when it's clear from the text.
-6. When the text refers to a person's relative, pet, or associate by a bare term, qualify the
+7. When the text refers to a person's relative, pet, or associate by a bare term, qualify the
    entity with the possessor's name (e.g., "Dr. Osei's colleague" not "colleague").
-7. If a phrase would not be meaningful and distinguishable when read alone later, do NOT extract it.
-8. When in doubt, do NOT extract.
+8. If a phrase would not be meaningful and distinguishable when read alone later, do NOT extract it.
+9. Do not extract pure emotional states or vague inner qualities unless the text treats them as
+   named, stable concepts in their own right.
+10. When in doubt, do NOT extract.
 
 {context['custom_extraction_instructions']}
 
@@ -336,6 +360,12 @@ Do NOT extract: "results" (generic noun), "340" (number), "patients" (generic no
 Text: "Alex shared a pic after the event and said scoring the last basket felt incredible."
 Good extractions: "Alex" (Person)
 Do NOT extract: "pic" (generic media noun), "event" (generic event noun), "basket" (ambiguous bare noun)
+</EXAMPLE>
+
+<EXAMPLE>
+Text: "Furkan prefers short, direct, practical answers. For important technical decisions he wants clear follow-up questions instead of speculation. He works incrementally and wants testing after each step."
+Good extractions: "Furkan" (Person), "short direct practical answers" (Preference), "clear follow-up questions" (Preference), "speculation" (Topic), "incremental work" (Preference), "testing after each step" (Practice)
+Do NOT extract: "prefers" (action), "important technical decisions" (too broad), "step" (generic noun)
 </EXAMPLE>
 """
     return [

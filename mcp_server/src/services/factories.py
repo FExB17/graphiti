@@ -15,6 +15,7 @@ except ImportError:
     HAS_FALKOR = False
 
 # Kuzu support removed - FalkorDB is now the default
+from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
 from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
 from graphiti_core.llm_client import LLMClient, OpenAIClient
 from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
@@ -94,6 +95,57 @@ def _validate_api_key(provider_name: str, api_key: str | None, logger) -> str:
     return api_key
 
 
+def _normalize_openai_compatible_base_url(
+    provider: str,
+    api_url: str | None,
+    *,
+    require_openai_v1_suffix: bool = False,
+) -> str | None:
+    """Normalize provider URLs for OpenAI-compatible clients.
+
+    Groq's Python SDK appends `/openai/v1` itself, while generic OpenAI-compatible
+    clients expect the final `/v1` endpoint in the configured base URL.
+    """
+    if not api_url:
+        return None
+
+    normalized = api_url.rstrip('/')
+
+    if provider == 'groq' and normalized.endswith('/openai/v1'):
+        return normalized[: -len('/openai/v1')]
+
+    if require_openai_v1_suffix and not normalized.endswith('/openai/v1'):
+        normalized = f'{normalized}/openai/v1'
+
+    return normalized
+
+
+def _build_openai_compatible_config(
+    *,
+    provider_name: str,
+    api_key: str,
+    api_url: str | None,
+    model: str,
+    temperature: float | None,
+    max_tokens: int,
+    small_model: str | None = None,
+    require_openai_v1_suffix: bool = False,
+) -> GraphitiLLMConfig:
+    provider_key = provider_name.lower()
+    return GraphitiLLMConfig(
+        api_key=api_key,
+        base_url=_normalize_openai_compatible_base_url(
+            provider_key,
+            api_url,
+            require_openai_v1_suffix=require_openai_v1_suffix,
+        ),
+        model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        small_model=small_model,
+    )
+
+
 class LLMClientFactory:
     """Factory for creating LLM clients based on configuration."""
 
@@ -114,17 +166,17 @@ class LLMClientFactory:
                 api_key = config.providers.openai.api_key
                 _validate_api_key('OpenAI', api_key, logger)
 
-                from graphiti_core.llm_client.config import LLMConfig as CoreLLMConfig
-
                 # Use the same model for both main and small model slots
                 small_model = config.model
 
-                llm_config = CoreLLMConfig(
+                llm_config = _build_openai_compatible_config(
+                    provider_name='OpenAI',
                     api_key=api_key,
+                    api_url=config.providers.openai.api_url,
                     model=config.model,
-                    small_model=small_model,
                     temperature=config.temperature,
                     max_tokens=config.max_tokens,
+                    small_model=small_model,
                 )
 
                 # Check if this is a reasoning model (o1, o3, gpt-5 family)
@@ -155,31 +207,25 @@ class LLMClientFactory:
                 api_key = azure_config.api_key
                 _validate_api_key('Azure OpenAI', api_key, logger)
 
-                # Azure OpenAI should use the standard AsyncOpenAI client with v1 compatibility endpoint
-                # See: https://github.com/getzep/graphiti README Azure OpenAI section
                 from openai import AsyncOpenAI
 
-                # Ensure the base_url ends with /openai/v1/ for Azure v1 compatibility
-                base_url = azure_config.api_url
-                if not base_url.endswith('/'):
-                    base_url += '/'
-                if not base_url.endswith('openai/v1/'):
-                    base_url += 'openai/v1/'
-
                 azure_client = AsyncOpenAI(
-                    base_url=base_url,
+                    base_url=_normalize_openai_compatible_base_url(
+                        'azure_openai',
+                        azure_config.api_url,
+                        require_openai_v1_suffix=True,
+                    ),
                     api_key=api_key,
                 )
 
-                # Then create the LLMConfig
-                from graphiti_core.llm_client.config import LLMConfig as CoreLLMConfig
-
-                llm_config = CoreLLMConfig(
+                llm_config = _build_openai_compatible_config(
+                    provider_name='Azure OpenAI',
                     api_key=api_key,
-                    base_url=base_url,
+                    api_url=azure_config.api_url,
                     model=config.model,
                     temperature=config.temperature,
                     max_tokens=config.max_tokens,
+                    require_openai_v1_suffix=True,
                 )
 
                 return AzureOpenAILLMClient(
@@ -233,9 +279,10 @@ class LLMClientFactory:
                 api_key = config.providers.groq.api_key
                 _validate_api_key('Groq', api_key, logger)
 
-                llm_config = GraphitiLLMConfig(
+                llm_config = _build_openai_compatible_config(
+                    provider_name='Groq',
                     api_key=api_key,
-                    base_url=config.providers.groq.api_url,
+                    api_url=config.providers.groq.api_url,
                     model=config.model,
                     temperature=config.temperature,
                     max_tokens=config.max_tokens,
@@ -356,6 +403,85 @@ class EmbedderFactory:
 
             case _:
                 raise ValueError(f'Unsupported Embedder provider: {provider}')
+
+
+class CrossEncoderFactory:
+    """Factory for creating rerankers from OpenAI-compatible LLM providers."""
+
+    @staticmethod
+    def create_for_llm(config: LLMConfig):
+        """Create an OpenAI-compatible reranker from the configured LLM provider."""
+        import logging
+
+        logger = logging.getLogger(__name__)
+        provider = config.provider.lower()
+
+        match provider:
+            case 'openai':
+                if not config.providers.openai:
+                    raise ValueError('OpenAI provider configuration not found')
+
+                api_key = config.providers.openai.api_key
+                _validate_api_key('OpenAI Reranker', api_key, logger)
+
+                reranker_config = _build_openai_compatible_config(
+                    provider_name='OpenAI',
+                    api_key=api_key,
+                    api_url=config.providers.openai.api_url,
+                    model=config.model,
+                    temperature=0,
+                    max_tokens=1,
+                    small_model=config.model,
+                )
+                return OpenAIRerankerClient(config=reranker_config)
+
+            case 'groq':
+                if not config.providers.groq:
+                    raise ValueError('Groq provider configuration not found')
+
+                api_key = config.providers.groq.api_key
+                _validate_api_key('Groq Reranker', api_key, logger)
+
+                reranker_config = _build_openai_compatible_config(
+                    provider_name='Groq',
+                    api_key=api_key,
+                    api_url=config.providers.groq.api_url,
+                    model=config.model,
+                    temperature=0,
+                    max_tokens=1,
+                    small_model=config.model,
+                )
+                return OpenAIRerankerClient(config=reranker_config)
+
+            case 'azure_openai':
+                if not config.providers.azure_openai:
+                    raise ValueError('Azure OpenAI provider configuration not found')
+
+                azure_config = config.providers.azure_openai
+                if not azure_config.api_url:
+                    raise ValueError('Azure OpenAI API URL is required')
+
+                api_key = azure_config.api_key
+                _validate_api_key('Azure OpenAI Reranker', api_key, logger)
+
+                reranker_config = _build_openai_compatible_config(
+                    provider_name='Azure OpenAI',
+                    api_key=api_key,
+                    api_url=azure_config.api_url,
+                    model=config.model,
+                    temperature=0,
+                    max_tokens=1,
+                    small_model=config.model,
+                    require_openai_v1_suffix=True,
+                )
+                return OpenAIRerankerClient(config=reranker_config)
+
+            case _:
+                logger.warning(
+                    f'No compatible reranker factory for LLM provider: {provider}. '
+                    'Falling back to Graphiti default.'
+                )
+                return None
 
 
 class DatabaseDriverFactory:
